@@ -1,95 +1,71 @@
-; Single Firework - VGA mode 13h (320x200), MASM 5.x
+; ============================================================================
+; 单发烟花动画 - VGA 模式 13h（320×200×256 色），MASM 5.x
+; 依赖：DOS + VGA 显存 0A000h + PC BIOS（INT 10h/15h/16h）
+; 操作：Esc 退出；烟花自动循环发射
+; ============================================================================
 
 .MODEL SMALL
 .STACK 400H
 
-SCREEN_W     EQU 320
-SCREEN_H     EQU 200
-MAX_PART     EQU 112
-PY_PART_CNT  EQU 110
-; 320x200: visible spray without filling the screen
-PY_SPD_MIN   EQU 20
-PY_SPD_RNG   EQU 12
-GRAVITY_FP   EQU 30
-DRAG_SHIFT   EQU 6
-PY_SPEED_MUL EQU 50H
-SPD_SCALE_MIN EQU 2
-SPD_SCALE_RNG EQU 30
-SPD_SCALE_DIV EQU 4
-THEME_COUNT    EQU 6
-THEME_MAX_COLORS EQU 9
-FADE_STEP    EQU 1
-LIFE_MIN     EQU 40
-LIFE_RNG     EQU 31
-PY_BASE_SPD  EQU 2C0H
-BURST_COUNT  EQU 56
-GOLD_COLOR   EQU 44
-WHITE_COLOR  EQU 255
-TRAIL_MAX    EQU 18
-TRAIL_MIN    EQU 1
-TRAIL_WID    EQU 4
-TRAIL_NEAR   EQU 6
-PART_BURST   EQU 3
-ROCKET_START_Y  EQU SCREEN_H - 8
-; v0=-900,a=14 -> v=0 at ~65 frames, rise~115px, apex y~77 (F=ma)
-ROCKET_V0_FP    EQU 0FC7CH
-ROCKET_ACCEL_FP EQU 14
-; ~65 frames x ~33ms ~= 2.1s wall clock to v=0 burst
-ASCENT_USEC_H   EQU 0
-ASCENT_USEC_L   EQU 2EE0H
-FRAME_CPU_LOOP  EQU 400H
-BURST_RADIUS_MAX EQU 5
-BURST_USEC_H     EQU 0
-BURST_USEC_L     EQU 04D19H
-BURST_DELAY      EQU 0400H
-SOUND_OFF        EQU 0
-SOUND_ASCENT     EQU 1
-SOUND_VICTORY    EQU 2
-SOUND_ASCENT_BASE EQU 120
-SOUND_ASCENT_STEP EQU 7
-SOUND_ASCENT_MAX  EQU 520
-VICTORY_LEN       EQU 12
-VICTORY_TICK_DIV  EQU 2
+; ---------- 屏幕与粒子容量 ----------
+SCREEN_W     EQU 320          ; 屏幕宽度（像素）
+SCREEN_H     EQU 200          ; 屏幕高度（像素）
+MAX_PART     EQU 112          ; 粒子槽总数（0=火箭，1..N=爆炸粒子）
+PY_PART_CNT  EQU 110          ; 每次爆炸生成的粒子数
+
+; ---------- 爆炸粒子物理（定点数） ----------
+GRAVITY_FP   EQU 30           ; 重力加速度（8.8 定点，每帧加到 vy）
+PY_SPEED_MUL EQU 50H          ; 方向向量 × 此系数得初速度
+SPD_SCALE_MIN EQU 2           ; 速度缩放随机下限
+SPD_SCALE_RNG EQU 30          ; 速度缩放随机范围
+SPD_SCALE_DIV EQU 4           ; 速度缩放除数（右移位数）
+
+; ---------- 主题配色 ----------
+THEME_COUNT    EQU 6          ; 主题数：金/绿/红/蓝/紫/青
+THEME_MAX_COLORS EQU 9        ; 每主题最多调色板条目数
+LIFE_MIN     EQU 40           ; 粒子最短寿命（帧）
+LIFE_RNG     EQU 31           ; 粒子寿命随机附加帧数
+GOLD_COLOR   EQU 44           ; 金色调色板索引
+
+; ---------- 火箭尾迹 ----------
+TRAIL_MAX    EQU 18           ; 尾迹最大长度（像素行）
+TRAIL_MIN    EQU 1            ; 尾迹最小长度
+
+; ---------- 粒子状态标志 ----------
+PART_BURST   EQU 3            ; PartActive=3 表示爆炸散射粒子
+
+; ---------- 火箭升空参数 ----------
+ROCKET_START_Y  EQU SCREEN_H - 8   ; 火箭起始 Y（近屏幕底部）
+; v0=-900, a=+14 → 约 65 帧后速度归零，上升约 115px，顶点 y≈77
+ROCKET_V0_FP    EQU 0FC7CH      ; 初速度（8.8 定点，负值=向上）
+ROCKET_ACCEL_FP EQU 14          ; 加速度（模拟重力减速上升）
+; 约 65 帧 × 33ms ≈ 2.1 秒到达顶点并爆炸
+ASCENT_USEC_H   EQU 0           ; 升空帧 BIOS 延时（微秒，高字）
+ASCENT_USEC_L   EQU 2EE0H       ; 升空帧 BIOS 延时（微秒，低字 ≈12000μs）
+FRAME_CPU_LOOP  EQU 400H        ; 每帧额外空循环次数（调节 CPU 占用）
+
+; ---------- 爆炸阶段帧率 ----------
+BURST_USEC_H     EQU 0          ; 爆炸阶段帧延时（高字）
+BURST_USEC_L     EQU 04D19H     ; 爆炸阶段帧延时（低字）
+BURST_DELAY      EQU 0400H      ; 空闲等待循环次数
 
 .DATA
-    RandSeed     DW 0
-    ExitFlag     DB 0
-    FrameCnt     DW 0
-    RelaunchDly  DB 0
-    RocketPrevY  DW 0
-    RocketTrailLen DB 0
-    RocketPosFp  DW 0
-    RocketVelFp  DW 0
-    AscentFrame  DW 0
-    BurstHold    DB 0
-    FlashTimer   DB 0
-    BurstX       DW 0
-    BurstY       DW 0
-    BurstIdx     DB 0
-    BurstRadius  DB 0
-    BurstExpandDly DB 0
-    BurstFired     DB 0
-    ThemeIdx       DB 0
-    BurstTheme     DB 0
-    SoundMode      DB 0
-    SoundStep      DB 0
-    SoundTick      DB 0
-    ; SMB1 Course Clear: G5-C6-E6-C6-E6-G6-E6-C6-D6-G6 + hold
-    VictoryFanfareTab DW 784,1047,1319,1047,1319,1568,1319,1047,1175,1568,1568,0
-    ParticleMode   DB 0
-    RingInnerSq    DW 0
-    RingOuterSq    DW 0
-    RingRad        DB 0
-    TrailCnt       DB 0
-    TrailX         DW 8 DUP(0)
-    TrailY         DW 8 DUP(0)
-    PartBurstIdx DB MAX_PART DUP(0)
-    CosTab32     DB 4,4,4,3,3,2,2,1,0,0FFH,0FEH,0FEH,0FDH,0FDH,0FCH,0FCH
-                 DB 0FCH,0FCH,0FCH,0FDH,0FDH,0FEH,0FEH,0FFH,0,1,2,2,3,3,4,4
-    SinTab32     DB 0,1,2,2,3,3,4,4,4,4,4,3,3,2,2,1
-                 DB 0,0FFH,0FEH,0FEH,0FDH,0FDH,0FCH,0FCH,0FCH,0FCH,0FCH,0FDH,0FDH,0FEH,0FEH,0FFH
+    ; ---------- 全局状态 ----------
+    RandSeed     DW 0           ; 伪随机数种子（INT 1Ah 时钟初始化）
+    ExitFlag     DB 0           ; 1=用户按 Esc，主循环退出
+    RelaunchDly  DB 0           ; 全部粒子消失后的重发等待帧数
+    RocketPosFp  DW 0           ; 火箭位置（8.8 定点）
+    RocketVelFp  DW 0           ; 火箭速度（8.8 定点）
+    BurstHold    DB 0           ; 爆炸后帧延时计数（DrawParticles/ShortDelay）
+    BurstX       DW 0           ; 爆炸中心 X
+    BurstY       DW 0           ; 爆炸中心 Y
+    BurstFired     DB 0         ; 1=本发烟花已爆炸
+    ThemeIdx       DB 0         ; 下一发使用的主题索引
+    BurstTheme     DB 0         ; 当前爆炸使用的主题索引
+
+    ; ---------- 六色主题：每主题颜色数 / 火箭色 / 调色板索引表 ----------
     ThemeColorCntTab DB 9,5,5,5,5,5
-    ThemeRocketTab   DB 44,201,220,230,240,190
+    ThemeRocketTab   DB 44,201,220,230,240,190   ; 金/绿/红/蓝/紫/青
     ThemeColors      DB 44,45,46,47,249,250,251,252,253
                      DB 201,206,210,211,212,0,0,0,0
                      DB 220,221,222,223,224,0,0,0,0
@@ -97,6 +73,9 @@ VICTORY_TICK_DIV  EQU 2
                      DB 240,241,242,243,244,0,0,0,0
                      DB 190,191,192,193,194,0,0,0,0
 
+    ; ---------- 爆炸散射方向表（110 个预计算方向，近似单位圆均匀采样） ----------
+    ; 与 PY_PART_CNT 一一对应：第 i 个粒子用 PyDirVX[i], PyDirVY[i]
+    ; 分量范围约 -6..+6，在 SPBAddOne 中 × PY_SPEED_MUL(80) 再随机缩放
     PyDirVX      DB 6,6,6,6,5,5,5,4,4,3,2
                  DB 2,1,1,0,0FFH,0FEH,0FEH,0FDH,0FDH,0FCH,0FCH
                  DB 0FBH,0FBH,0FAH,0FAH,0FAH,0FAH,0FAH,0FAH,0FAH,0FAH,0FBH
@@ -118,120 +97,93 @@ VICTORY_TICK_DIV  EQU 2
                  DB 0FCH,0FCH,0FBH,0FBH,0FBH,0FAH,0FAH,0FAH,0FAH,0FAH,0FAH
                  DB 0FAH,0FBH,0FBH,0FBH,0FCH,0FCH,0FDH,0FDH,0FEH,0FFH,0FFH
 
-    BurstTabVX   DB 6,6,6,6,5,5,5,4,4,3,3,2,1,1,0
-                 DB 0FFH,0FFH,0FEH,0FDH,0FDH,0FCH,0FCH,0FBH,0FBH,0FBH
-                 DB 0FAH,0FAH,0FAH,0FAH,0FAH,0FAH,0FAH,0FBH,0FBH,0FBH
-                 DB 0FCH,0FCH,0FDH,0FDH,0FEH,0FFH,0FFH,0,1,1,2,3,3,4,4,5,5,5,6,6,6
-    BurstTabVY   DB 0,1,1,2,3,3,4,4,5,5,5,6,6,6,6
-                 DB 6,6,6,5,5,5,4,4,3,3,2,1,1,0
-                 DB 0FFH,0FFH,0FEH,0FDH,0FDH,0FCH,0FCH,0FBH,0FBH,0FBH
-                 DB 0FAH,0FAH,0FAH,0FAH,0FAH,0FAH,0FAH,0FBH,0FBH,0FBH
-                 DB 0FCH,0FCH,0FDH,0FDH,0FEH,0FFH,0FFH
-    BurstColors  DB BURST_COUNT DUP(GOLD_COLOR)
-
-    PartX        DW MAX_PART DUP(0)
-    PartY        DW MAX_PART DUP(0)
-    PartXFp      DW MAX_PART DUP(0)
-    PartYFp      DW MAX_PART DUP(0)
-    PartVelXFp   DW MAX_PART DUP(0)
-    PartVelYFp   DW MAX_PART DUP(0)
-    PartColor    DB MAX_PART DUP(0)
-    PartSize     DB MAX_PART DUP(2)
-    PartLife     DB MAX_PART DUP(0)
-    PartActive   DB MAX_PART DUP(0)
-    SparkOff     DB 0FDH,0FEH,0FFH,0,1,2,3
+    ; ---------- 粒子数组（槽 0=火箭，1..MAX_PART-1=爆炸粒子） ----------
+    ; 访问约定：字节数组 PartColor/PartLife/PartActive/PartSize 用 [SI]
+    ;           字数组 PartX/PartY/PartXFp 等用 [SI]，SI 须先 SHL 1
+    PartX        DW MAX_PART DUP(0)    ; 整数像素 X（屏幕列）
+    PartY        DW MAX_PART DUP(0)    ; 整数像素 Y（屏幕行，向下为正）
+    PartXFp      DW MAX_PART DUP(0)    ; 亚像素 X 累加器（8.8 定点小数）
+    PartYFp      DW MAX_PART DUP(0)    ; 亚像素 Y 累加器
+    PartVelXFp   DW MAX_PART DUP(0)    ; X 速度（8.8 定点，散射时恒定）
+    PartVelYFp   DW MAX_PART DUP(0)    ; Y 速度（8.8 定点，每帧 +GRAVITY_FP）
+    PartColor    DB MAX_PART DUP(0)    ; VGA 调色板索引
+    PartSize     DB MAX_PART DUP(2)    ; 绘制尺寸：1=单点，2=2×2，3=3×3
+    PartLife     DB MAX_PART DUP(0)    ; 剩余寿命（帧），每帧减 1，0=消亡
+    PartActive   DB MAX_PART DUP(0)    ; 0=空闲，1=火箭，3(PART_BURST)=散射
 
 .CODE
+
+; ----------------------------------------------------------------------------
+; MAIN - 程序入口
+;
+; 初始化：VGA 13h → 调色板 → 发射第一发
+; 主循环每帧顺序：
+;   UpdateParticles → ClearScreen → DrawParticles → CheckRelaunch → ShortDelay
+; Esc 退出时恢复文本模式 03h 并 INT 21h 4C00h 返回 DOS
+; ----------------------------------------------------------------------------
 MAIN PROC
         MOV     AX, @DATA
         MOV     DS, AX
 
+        ; 用 BIOS 时钟（INT 1Ah）初始化随机种子
         MOV     AH, 00H
         INT     1AH
         MOV     RandSeed, DX
 
-        CALL    InitVGA
-        CALL    InitPalette
-        CALL    InitThemePalette
-        CALL    LaunchRocket
+        CALL    InitVGA           ; 切换 VGA 320×200×256
+        CALL    InitPalette       ; 默认调色板（全黑底）
+        CALL    InitThemePalette  ; 写入六色主题调色板
+        CALL    LaunchRocket      ; 发射第一发烟花
 
 MainLoop:
-        CALL    CheckEsc
+        CALL    CheckEsc          ; 检测 Esc
         CMP     ExitFlag, 1
         JNE     MainWork
-        CALL    SpeakerOff
-        MOV     AX, 0003H
+        MOV     AX, 0003H         ; 恢复 80×25 文本模式
         INT     10H
-        MOV     AX, 4C00H
+        MOV     AX, 4C00H         ; DOS 退出
         INT     21H
         JMP     MainLoop
 MainWork:
-        INC     FrameCnt
-        CALL    CheckSpace
-        CALL    UpdateParticles
-        CALL    UpdateSound
-        CALL    CheckBurstDone
-        CMP     BurstHold, 0
-        JNE     DoClr
-        CALL    HasBurstParticles
-        CMP     AL, 0
-        JNE     DoClr
-        CMP     ParticleMode, 1
-        JE      DoClr
-        CMP     PartActive[0], 1
-        JNE     SkipClr
-        CMP     BurstFired, 0
-        JNE     DoClr
-        CALL    EraseRocket
-        JMP     SkipClr
-DoClr:
-        CALL    ClearScreen
-SkipClr:
-        CALL    DrawParticles
-        CMP     PartActive[0], 1
-        JNE     SkipPrev
-        MOV     AX, PartY[0]
-        MOV     RocketPrevY, AX
-SkipPrev:
-        CALL    CheckRelaunch
-        CALL    ShortDelay
+        CALL    UpdateParticles   ; 物理：火箭上升 / 散射运动 / 顶点爆炸
+        CALL    ClearScreen       ; 全屏写 0（黑），下一过程重绘当前帧
+        CALL    DrawParticles     ; 画火箭或爆炸粒子
+        CALL    CheckRelaunch     ; 全部消失后计数 75 帧再发射
+        CALL    ShortDelay        ; 按阶段调节帧间隔
         JMP     MainLoop
 MAIN ENDP
 
+; ----------------------------------------------------------------------------
+; InitVGA - INT 10h 设置 VGA 模式 13h（320×200，256 色）
+; ----------------------------------------------------------------------------
 InitVGA PROC
         MOV     AX, 0013H
         INT     10H
         RET
 InitVGA ENDP
 
+; ----------------------------------------------------------------------------
+; InitPalette - 将调色板 0 号设为黑色（ClearScreen 写 0 对应此色）
+; ----------------------------------------------------------------------------
 InitPalette PROC
         PUSH    AX
-        PUSH    BX
         PUSH    DX
         MOV     DX, 3C8H
         XOR     AX, AX
-        OUT     DX, AL
-        INC     DX
-        XOR     BX, BX
-PalLoop:
-        MOV     AL, BL
-        MOV     AH, AL
-        MOV     DX, 3C8H
-        OUT     DX, AL
-        INC     DX
-        XOR     AX, AX
-        OUT     DX, AL
-        OUT     DX, AL
-        OUT     DX, AL
-        INC     BX
-        CMP     BX, 256
-        JL      PalLoop
+        OUT     DX, AL          ; 选槽位 0
+        MOV     DX, 3C9H
+        OUT     DX, AL          ; R=0
+        OUT     DX, AL          ; G=0
+        OUT     DX, AL          ; B=0
         POP     DX
-        POP     BX
         POP     AX
         RET
 InitPalette ENDP
 
+; ----------------------------------------------------------------------------
+; SetPalEntry - 设置单个调色板条目
+; 输入：AL=索引, BL=R, BH=G, CL=B（各 0..63）
+; ----------------------------------------------------------------------------
 SetPalEntry PROC
         PUSH    AX
         PUSH    BX
@@ -255,7 +207,10 @@ SetPalEntry PROC
         RET
 SetPalEntry ENDP
 
-; palette entries for all rotating themes (base is black from InitPalette)
+; ----------------------------------------------------------------------------
+; InitThemePalette - 为六色主题写入自定义 RGB（金/绿/红/蓝/紫/青各一组）
+; 基础黑色由 InitPalette 提供
+; ----------------------------------------------------------------------------
 InitThemePalette PROC
         PUSH    AX
         PUSH    BX
@@ -436,34 +391,9 @@ InitThemePalette PROC
         RET
 InitThemePalette ENDP
 
-FadeScreen PROC
-        PUSH    AX
-        PUSH    CX
-        PUSH    DI
-        PUSH    ES
-        MOV     AX, 0A000H
-        MOV     ES, AX
-        MOV     CX, 64000
-        XOR     DI, DI
-FadeLoop:
-        MOV     AL, ES:[DI]
-        CMP     AL, FADE_STEP
-        JB      FadeZero
-        SUB     AL, FADE_STEP
-        MOV     ES:[DI], AL
-        JMP     FadeNext
-FadeZero:
-        MOV     BYTE PTR ES:[DI], 0
-FadeNext:
-        INC     DI
-        LOOP    FadeLoop
-        POP     ES
-        POP     DI
-        POP     CX
-        POP     AX
-        RET
-FadeScreen ENDP
-
+; ----------------------------------------------------------------------------
+; ClearScreen - 清空 VGA 显存 0A000h（64000 字节全写 0）
+; ----------------------------------------------------------------------------
 ClearScreen PROC
         PUSH    AX
         PUSH    CX
@@ -482,51 +412,20 @@ ClearScreen PROC
         RET
 ClearScreen ENDP
 
-; erase previous rocket+trail band only (fast vs full clear)
-EraseRocket PROC
-        PUSH    AX
-        PUSH    BX
-        PUSH    CX
-        PUSH    DI
-        PUSH    ES
-        PUSH    SI
-        MOV     AX, 0A000H
-        MOV     ES, AX
-        MOV     BX, RocketPrevY
-        SUB     BX, 2
-        MOV     SI, RocketPrevY
-        ADD     SI, TRAIL_MAX
-        ADD     SI, 12
-ERLoop:
-        CMP     BX, SI
-        JG      ERExit
-        CMP     BX, 0
-        JL      ERNext
-        CMP     BX, SCREEN_H
-        JGE     ERNext
-        MOV     AX, BX
-        MOV     CX, 320
-        MUL     CX
-        ADD     AX, 158
-        MOV     DI, AX
-        MOV     CX, 4
-        XOR     AL, AL
-        CLD
-        REP     STOSB
-ERNext:
-        INC     BX
-        JMP     ERLoop
-ERExit:
-        POP     SI
-        POP     ES
-        POP     DI
-        POP     CX
-        POP     BX
-        POP     AX
-        RET
-EraseRocket ENDP
-
-; BX=y, CX=x, AL=color
+; ----------------------------------------------------------------------------
+; PutPixel - 在 VGA 显存绘制单像素
+; 输入：BX=y, CX=x, AL=调色板颜色索引；坐标越界则直接返回
+;
+; 显存布局（模式 13h，320×200，每像素 1 字节）：
+;   字节偏移 offset = y × SCREEN_W + x = y × 320 + x
+;   线性寻址，无行尾填充（pitch = 320）
+;   物理地址 = 段 0A000h : 偏移 offset  →  代码中 ES=0A000h, DI=offset
+;
+; 实现步骤：
+;   1. 边界检查：0 ≤ x < 320，0 ≤ y < 200
+;   2. DI = y；DI × 320；DI += x
+;   3. ES:[DI] = AL（写入调色板索引，非 RGB）
+; ----------------------------------------------------------------------------
 PutPixel PROC
         PUSH    DX
         PUSH    DI
@@ -558,129 +457,14 @@ PPExit:
         RET
 PutPixel ENDP
 
-AddSigned PROC
-        CMP     DL, 80H
-        JAE     ASNeg
-        XOR     DH, DH
-        ADD     AX, DX
-        RET
-ASNeg:
-        NEG     DL
-        XOR     DH, DH
-        SUB     AX, DX
-        RET
-AddSigned ENDP
-
-; 7x7 spark, white core + colored ring
-DrawSpark PROC
-        MOV     DH, AL
-        PUSH    BP
-        PUSH    AX
-        PUSH    BX
-        PUSH    CX
-        PUSH    DX
-        PUSH    SI
-        PUSH    DI
-        MOV     SI, BX
-        MOV     DI, CX
-        MOV     AL, DH
-        CALL    PutPixel
-        XOR     BP, BP
-DSYLoop:
-        CMP     BP, 7
-        JAE     DSExit
-        XOR     BX, BX
-DSXLoop:
-        CMP     BX, 7
-        JAE     DSYNext
-        PUSH    AX
-        PUSH    BX
-        PUSH    CX
-        PUSH    DX
-        MOV     AL, SparkOff[BP]
-        MOV     DL, AL
-        MOV     AX, SI
-        CALL    AddSigned
-        PUSH    AX
-        MOV     AL, SparkOff[BX]
-        MOV     DL, AL
-        MOV     AX, DI
-        CALL    AddSigned
-        MOV     CX, AX
-        POP     BX
-        MOV     AL, DH
-        CALL    PutPixel
-        POP     DX
-        POP     CX
-        POP     BX
-        POP     AX
-        INC     BX
-        JMP     DSXLoop
-DSYNext:
-        INC     BP
-        JMP     DSYLoop
-DSExit:
-        POP     DI
-        POP     SI
-        POP     DX
-        POP     CX
-        POP     BX
-        POP     AX
-        POP     BP
-        RET
-DrawSpark ENDP
-
-; SI=head y, DI=x: erase column strip between prev and current head
-TrimRocketCol PROC
-        PUSH    AX
-        PUSH    BX
-        PUSH    CX
-        PUSH    DX
-        MOV     BX, SI
-        MOV     AX, RocketPrevY
-        CMP     AX, BX
-        JAE     TRCFromCur
-        XCHG    AX, BX
-TRCFromCur:
-        MOV     DX, AX
-        XOR     AH, AH
-        MOV     AL, TRAIL_MAX
-        ADD     DX, AX
-        ADD     DX, 3
-        CMP     DX, SCREEN_H
-        JB      TRCHiOk
-        MOV     DX, SCREEN_H
-TRCHiOk:
-TRCY:
-        CMP     BX, DX
-        JAE     TRCDone
-        MOV     CX, DI
-        SUB     CX, TRAIL_WID
-TRCX:
-        MOV     AX, DI
-        ADD     AX, TRAIL_WID
-        CMP     CX, AX
-        JA      TRCYNext
-        PUSH    BX
-        PUSH    CX
-        XOR     AX, AX
-        CALL    PutPixel
-        POP     CX
-        POP     BX
-        INC     CX
-        JMP     TRCX
-TRCYNext:
-        INC     BX
-        JMP     TRCY
-TRCDone:
-        POP     DX
-        POP     CX
-        POP     BX
-        POP     AX
-        RET
-TrimRocketCol ENDP
-
-; AL=trail length from |RocketVelFp|
+; ----------------------------------------------------------------------------
+; GetRocketTrailLen - 根据火箭当前速度估算尾迹长度
+; 输出：AL = 尾迹行数（TRAIL_MIN .. TRAIL_MAX）
+;
+; 速度越快尾迹越长：trail = |RocketVelFp| >> 4
+;   两次算术右移（÷16）把 8.8 定点速度映射到像素行数
+;   例：|v|≈900(0x384) → 900/16≈56，截断到 TRAIL_MAX=18
+; ----------------------------------------------------------------------------
 GetRocketTrailLen PROC
         PUSH    BX
         MOV     AX, RocketVelFp
@@ -703,7 +487,11 @@ GRTLDone:
         RET
 GetRocketTrailLen ENDP
 
-; BX=y, DI=center x, AL=color -> 2px-wide trail row
+; ----------------------------------------------------------------------------
+; DrawTrail2W - 在指定 Y 行绘制 2 像素宽的尾迹
+; 输入：BX=y, DI=中心 x, AL=颜色
+; 在 (x-1,y) 与 (x,y) 各画 1 像素，形成 2px 宽横条
+; ----------------------------------------------------------------------------
 DrawTrail2W PROC
         PUSH    AX
         PUSH    BX
@@ -722,51 +510,14 @@ DrawTrail2W PROC
         RET
 DrawTrail2W ENDP
 
-; AL=color, BX=y, CX=center x, DL=segment from head (1=nearest)
-DrawTrailRow PROC
-        PUSH    AX
-        PUSH    BX
-        PUSH    CX
-        PUSH    DX
-        PUSH    SI
-        PUSH    DI
-        MOV     DH, AL
-        MOV     DI, CX
-        MOV     AL, TRAIL_WID
-        CMP     DL, TRAIL_NEAR
-        JA      DTRMid
-        ADD     AL, 3
-        JMP     DTRSetW
-DTRMid:
-        CMP     DL, 12
-        JA      DTRSetW
-        INC     AL
-DTRSetW:
-        CBW
-        MOV     BL, AL
-        XOR     BH, BH
-        NEG     AX
-        MOV     SI, AX
-DTRX:
-        MOV     CX, DI
-        ADD     CX, SI
-        MOV     AL, DH
-        PUSH    BX
-        CALL    PutPixel
-        POP     BX
-        INC     SI
-        CMP     SI, BX
-        JLE     DTRX
-        POP     DI
-        POP     SI
-        POP     DX
-        POP     CX
-        POP     BX
-        POP     AX
-        RET
-DrawTrailRow ENDP
-
-; 2x2 head + 2px trail, color from PartColor[0]
+; ----------------------------------------------------------------------------
+; DrawRocket - 绘制上升中的火箭
+; 输入：BX=y（头部行）, CX=x（头部中心列）；颜色取自 PartColor[0]
+;
+; 结构：先向上（Y 增大方向）画尾迹，再在头部位置画 2×2 方块
+;   尾迹行数由 GetRocketTrailLen 决定，每行调用 DrawTrail2W
+;   头部用 DrawDot2，即当前 (x,y) 为左上角
+; ----------------------------------------------------------------------------
 DrawRocket PROC
         PUSH    AX
         PUSH    BX
@@ -779,8 +530,7 @@ DrawRocket PROC
         XOR     BX, BX
         MOV     DH, PartColor[BX]
         CALL    GetRocketTrailLen
-        MOV     RocketTrailLen, AL
-        MOV     DL, RocketTrailLen
+        MOV     DL, AL
         MOV     BX, SI
 DRTrail:
         CMP     DL, 0
@@ -807,7 +557,11 @@ DRHead:
         RET
 DrawRocket ENDP
 
-; BX=y CX=x AL=color, draws 3x3 dot (signed -1..1 loop; byte CMP breaks on 0FFH)
+; ----------------------------------------------------------------------------
+; DrawDot - 绘制 3×3 方块（PartSize=3 的爆炸粒子）
+; 输入：BX=y, CX=x, AL=颜色（x,y 为方块左上角）
+; 双重循环 dy,dx ∈ {-1,0,1}，共 9 次 PutPixel
+; ----------------------------------------------------------------------------
 DrawDot PROC
         PUSH    AX
         PUSH    BX
@@ -855,7 +609,11 @@ DDExit:
         RET
 DrawDot ENDP
 
-; BX=y CX=x AL=color, draws 2x2 dot (burst particles)
+; ----------------------------------------------------------------------------
+; DrawDot2 - 绘制 2×2 方块（火箭头部、PartSize=2 的粒子）
+; 输入：BX=y, CX=x, AL=颜色（x,y 为方块左上角）
+; 双重循环 dy,dx ∈ {-1,0}，共 4 次 PutPixel
+; ----------------------------------------------------------------------------
 DrawDot2 PROC
         PUSH    AX
         PUSH    BX
@@ -903,10 +661,19 @@ DD2Exit:
         RET
 DrawDot2 ENDP
 
-; 8.8 fixed-point: pos+=vel, vel+=accel; round to pixel for PartY[0]
+; ----------------------------------------------------------------------------
+; UpdateRocketAscent - 火箭物理更新（8.8 定点，每帧调用一次）
+;
+; 8.8 定点：16 位 DW，高 8 位=整数像素，低 8 位=小数（1/256 像素）
+;   RocketPosFp += RocketVelFp     ; 位置累加速度
+;   RocketVelFp += ROCKET_ACCEL_FP ; 速度累加加速度（正值→向下，抵消上升）
+;   PartY[0] = round(RocketPosFp)  ; (pos + 0x80) / 256 四舍五入到整数行
+;
+; 屏幕 Y 轴向下为正，初速 ROCKET_V0_FP 为负→向上飞；
+; 约 65 帧后 RocketVelFp≥0，UpdateParticles 在顶点触发 TriggerBurst
+; ----------------------------------------------------------------------------
 UpdateRocketAscent PROC
         PUSH    AX
-        INC     AscentFrame
         MOV     AX, RocketVelFp
         ADD     RocketPosFp, AX
         MOV     AX, ROCKET_ACCEL_FP
@@ -921,26 +688,32 @@ UpdateRocketAscent PROC
         RET
 UpdateRocketAscent ENDP
 
+; ----------------------------------------------------------------------------
+; DrawParticles - 每帧统一绘制入口（在 ClearScreen 之后调用）
+;
+; 分支逻辑（三者互斥）：
+;   1. 无活跃散射粒子 且 BurstHold=0 且 火箭存活(PartActive[0]=1)
+;      → 画火箭（DrawRocket）
+;   2. 否则进入散射绘制循环（槽 1..MAX_PART-1）：
+;      PartActive=PART_BURST 且 PartLife>0 的粒子，按 PartSize 选：
+;        1 → PutPixel（单点）
+;        2 → DrawDot2（2×2）
+;        3 → DrawDot（3×3）
+;   3. 散射循环结束后若 BurstHold>0，递减 BurstHold
+;      （粒子已全部消失时仍走此路径，仅用于倒计时，不画任何像素）
+;
+; 字数组 PartX/PartY 访问：索引 SI 须先 SHL 1（字节偏移 = 索引×2）
+; ----------------------------------------------------------------------------
 DrawParticles PROC
         PUSH    AX
         PUSH    BX
         PUSH    CX
         PUSH    SI
         PUSH    DI
-        CMP     FlashTimer, 0
-        JE      DPNoFlash
-        CMP     BurstFired, 0
-        JE      DPNoFlash
-        MOV     AX, BurstY
-        CMP     AX, 20
-        JL      DPNoFlash
-        CALL    DrawBurstFlash
-        DEC     FlashTimer
-DPNoFlash:
-        CMP     BurstHold, 0
-        JNE     DPBurstDraw
         CALL    HasBurstParticles
         CMP     AL, 0
+        JNE     DPBurstDraw
+        CMP     BurstHold, 0
         JNE     DPBurstDraw
         CMP     PartActive[0], 1
         JNE     DPExit
@@ -964,12 +737,6 @@ DPBLoop:
         MOV     BX, PartY[SI]
         MOV     CX, PartX[SI]
         MOV     AL, PartColor[DI]
-        OR      AL, AL
-        JNZ     DPBGo
-        MOV     BL, BurstTheme
-        XOR     BH, BH
-        MOV     AL, ThemeRocketTab[BX]
-DPBGo:
         PUSH    DI
         MOV     DL, PartSize[DI]
         CMP     DL, 3
@@ -1001,144 +768,26 @@ DPExit:
         RET
 DrawParticles ENDP
 
-; BX = frequency Hz -> PC speaker square wave
-SetSpeakerFreq PROC
-        PUSH    AX
-        PUSH    BX
-        PUSH    DX
-        CMP     BX, 40
-        JAE     SSFHzOk
-        MOV     BX, 40
-SSFHzOk:
-        MOV     AX, 34DCH
-        MOV     DX, 12H
-        DIV     BX
-        PUSH    AX
-        MOV     AL, 0B6H
-        OUT     43H, AL
-        POP     AX
-        OUT     42H, AL
-        MOV     AL, AH
-        OUT     42H, AL
-        IN      AL, 61H
-        OR      AL, 03H
-        OUT     61H, AL
-        POP     DX
-        POP     BX
-        POP     AX
-        RET
-SetSpeakerFreq ENDP
-
-SpeakerOff PROC
-        PUSH    AX
-        IN      AL, 61H
-        AND     AL, 0FCH
-        OUT     61H, AL
-        POP     AX
-        RET
-SpeakerOff ENDP
-
-SoundStop PROC
-        MOV     SoundMode, SOUND_OFF
-        CALL    SpeakerOff
-        RET
-SoundStop ENDP
-
-UpdateSoundAscent PROC
-        PUSH    AX
-        PUSH    BX
-        CMP     PartActive[0], 1
-        JNE     USASStop
-        CMP     BurstFired, 0
-        JNE     USASStop
-        MOV     AX, AscentFrame
-        MOV     BX, SOUND_ASCENT_STEP
-        MUL     BX
-        ADD     AX, SOUND_ASCENT_BASE
-        CMP     AX, SOUND_ASCENT_MAX
-        JBE     USASSet
-        MOV     AX, SOUND_ASCENT_MAX
-USASSet:
-        MOV     BX, AX
-        CALL    SetSpeakerFreq
-        POP     BX
-        POP     AX
-        RET
-USASStop:
-        CALL    SoundStop
-        POP     BX
-        POP     AX
-        RET
-UpdateSoundAscent ENDP
-
-UpdateSoundVictory PROC
-        PUSH    AX
-        PUSH    BX
-        INC     SoundTick
-        MOV     AL, SoundTick
-        CMP     AL, VICTORY_TICK_DIV
-        JB      USVExit
-        MOV     SoundTick, 0
-        CMP     SoundStep, VICTORY_LEN
-        JAE     USVStop
-        MOV     BL, SoundStep
-        XOR     BH, BH
-        SHL     BX, 1
-        MOV     BX, VictoryFanfareTab[BX]
-        OR      BX, BX
-        JZ      USVRest
-        CALL    SetSpeakerFreq
-        JMP     USVNext
-USVRest:
-        CALL    SpeakerOff
-USVNext:
-        INC     SoundStep
-        CMP     SoundStep, VICTORY_LEN
-        JB      USVExit
-USVStop:
-        CALL    SoundStop
-USVExit:
-        POP     BX
-        POP     AX
-        RET
-UpdateSoundVictory ENDP
-
-UpdateSound PROC
-        PUSH    AX
-        CMP     SoundMode, SOUND_OFF
-        JE      USDone
-        CMP     SoundMode, SOUND_ASCENT
-        JE      USAsc
-        CALL    UpdateSoundVictory
-        JMP     USDone
-USAsc:
-        CALL    UpdateSoundAscent
-USDone:
-        POP     AX
-        RET
-UpdateSound ENDP
-
+; ----------------------------------------------------------------------------
+; ShortDelay - 控制主循环帧率（三种速度）
+;
+; 判定顺序：
+;   BurstHold≠0 或 仍有散射粒子 → 爆炸阶段
+;     INT 15h AH=86h 等待 BURST_USEC（≈20ms）+ FRAME_CPU_LOOP 空转
+;   否则 火箭存活(PartActive[0]=1) → 升空阶段
+;     INT 15h 等待 ASCENT_USEC（≈12ms）+ FRAME_CPU_LOOP 空转
+;   否则 → 空闲（等待重发）
+;     LOOP BURST_DELAY 次空转，几乎不占 CPU
+; ----------------------------------------------------------------------------
 ShortDelay PROC
         PUSH    AX
         PUSH    CX
         PUSH    DX
         CMP     BurstHold, 0
         JNE     SDBurst
-        CMP     ParticleMode, 0
-        JNE     SDBurst
         CALL    HasBurstParticles
         CMP     AL, 0
-        JE      SDAscent
-SDBurst:
-        MOV     AH, 86H
-        MOV     CX, BURST_USEC_H
-        MOV     DX, BURST_USEC_L
-        INT     15H
-        MOV     CX, FRAME_CPU_LOOP
-SDBurstCpu:
-        LOOP    SDBurstCpu
-        JMP     SDDone
-SDAscent:
+        JNE     SDBurst
         CMP     PartActive[0], 1
         JNE     SDIdle
         MOV     AH, 86H
@@ -1148,6 +797,15 @@ SDAscent:
         MOV     CX, FRAME_CPU_LOOP
 SDAscCpu:
         LOOP    SDAscCpu
+        JMP     SDDone
+SDBurst:
+        MOV     AH, 86H
+        MOV     CX, BURST_USEC_H
+        MOV     DX, BURST_USEC_L
+        INT     15H
+        MOV     CX, FRAME_CPU_LOOP
+SDBurstCpu:
+        LOOP    SDBurstCpu
         JMP     SDDone
 SDIdle:
         MOV     CX, BURST_DELAY
@@ -1159,6 +817,9 @@ SDDone:
         RET
 ShortDelay ENDP
 
+; ----------------------------------------------------------------------------
+; CheckEsc - 非阻塞检测 Esc（扫描码 1Bh），置 ExitFlag=1
+; ----------------------------------------------------------------------------
 CheckEsc PROC
         PUSH    AX
         MOV     AH, 01H
@@ -1173,46 +834,11 @@ CEExit: POP     AX
         RET
 CheckEsc ENDP
 
-CheckSpace PROC
-        PUSH    AX
-        PUSH    SI
-        MOV     AH, 01H
-        INT     16H
-        JZ      CSExit
-        MOV     AH, 00H
-        INT     16H
-        CMP     AL, 20H
-        JNE     CSExit
-        CMP     PartActive[0], 0
-        JNE     CSExit
-        MOV     SI, 1
-CSLoop:
-        CMP     SI, MAX_PART
-        JAE     CSGo
-        CMP     PartActive[SI], 0
-        JNE     CSExit
-        INC     SI
-        JMP     CSLoop
-CSGo:
-        CALL    LaunchRocketRand
-CSExit:
-        POP     SI
-        POP     AX
-        RET
-CheckSpace ENDP
-
-LaunchRocketRand PROC
-        PUSH    AX
-        CALL    LaunchRocket
-        MOV     CL, 160
-        CALL    RandMod
-        ADD     AL, 80
-        CBW
-        MOV     PartX[0], AX
-        POP     AX
-        RET
-LaunchRocketRand ENDP
-
+; ----------------------------------------------------------------------------
+; Rand - 线性同余伪随机数发生器（LCG）
+;   seed = seed × 8405h + 1（模 2^16）
+; 输出：AX = 新的 RandSeed；调用方取低字节或做取模
+; ----------------------------------------------------------------------------
 Rand PROC
         PUSH    DX
         PUSH    BX
@@ -1226,6 +852,11 @@ Rand PROC
         RET
 Rand ENDP
 
+; ----------------------------------------------------------------------------
+; RandMod - 生成 [0, CL-1] 均匀随机整数
+; 输入：CL = 上界（除数）；输出：AL = 余数
+; 实现：Rand() 后 DIV CL，商丢弃，余数在 AH→AL
+; ----------------------------------------------------------------------------
 RandMod PROC
         PUSH    BX
         CALL    Rand
@@ -1236,35 +867,51 @@ RandMod PROC
         RET
 RandMod ENDP
 
+; ============================================================================
+; 游戏逻辑：发射 → 上升 → 爆炸 → 散射 → 自动重发
+; ============================================================================
+
+; ----------------------------------------------------------------------------
+; LaunchRocket - 发射新一发烟花（程序启动与 CheckRelaunch 自动重发时调用）
+;
+; 步骤：
+;   1. 取 ThemeIdx 为主题，写入 BurstTheme，火箭颜色=ThemeRocketTab[主题]
+;   2. 初始化槽 0（火箭）：
+;        位置 (160, ROCKET_START_Y)，PartActive=1
+;        RocketPosFp = ROCKET_START_Y × 256（8.8 定点，与 PartY 对齐）
+;        RocketVelFp = ROCKET_V0_FP（负值，向上）
+;   3. 清空槽 1..MAX_PART-1 的全部粒子字段（坐标/速度/寿命/Active）
+;   4. ThemeIdx 循环递增（0..5 金/绿/红/蓝/紫/青）
+;   5. 复位 RelaunchDly、BurstHold、BurstFired
+;
+; 注意：不在此清屏，主循环每帧 ClearScreen 后重绘
+; ----------------------------------------------------------------------------
 LaunchRocket PROC
         PUSH    AX
         PUSH    BX
         PUSH    SI
-        CALL    ClearScreen
         MOV     AL, ThemeIdx
-        MOV     BurstTheme, AL
+        MOV     BurstTheme, AL          ; 本发爆炸配色主题
         MOV     BL, AL
         XOR     BH, BH
-        MOV     AL, ThemeRocketTab[BX]
+        MOV     AL, ThemeRocketTab[BX]  ; 火箭颜色
         XOR     SI, SI
-        MOV     PartX[SI], 160
+        MOV     PartX[SI], 160          ; 屏幕水平居中
         MOV     PartY[SI], ROCKET_START_Y
         MOV     PartColor[SI], AL
-        MOV     PartActive[SI], 1
-        MOV     RocketPrevY, ROCKET_START_Y
+        MOV     PartActive[SI], 1       ; 槽 0 = 火箭
         MOV     AX, ROCKET_START_Y
-        MOV     BX, 100H
+        MOV     BX, 100H                ; ×256 → 8.8 定点整数部分
         MUL     BX
         MOV     RocketPosFp, AX
         MOV     RocketVelFp, ROCKET_V0_FP
-        MOV     AscentFrame, 0
         MOV     BX, 1
 LRClr:
         CMP     BX, MAX_PART
         JGE     LRExit
-        MOV     PartActive[BX], 0
+        MOV     PartActive[BX], 0       ; 释放爆炸粒子槽
         MOV     SI, BX
-        SHL     SI, 1
+        SHL     SI, 1                  ; 字数组字节偏移
         MOV     PartX[SI], 0
         MOV     PartY[SI], 0
         MOV     PartXFp[SI], 0
@@ -1275,208 +922,32 @@ LRClr:
         INC     BX
         JMP     LRClr
 LRExit:
-        INC     ThemeIdx
+        INC     ThemeIdx                ; 下一发换主题
         CMP     ThemeIdx, THEME_COUNT
         JB      LRThemeOk
         MOV     ThemeIdx, 0
 LRThemeOk:
         MOV     RelaunchDly, 0
-        MOV     FlashTimer, 0
         MOV     BurstHold, 0
         MOV     BurstFired, 0
-        MOV     BurstY, SCREEN_H
-        MOV     BurstX, 160
-        MOV     TrailCnt, 0
-        MOV     ParticleMode, 0
-        MOV     BurstRadius, 0
-        MOV     SoundMode, SOUND_ASCENT
-        MOV     SoundStep, 0
-        MOV     SoundTick, 0
         POP     SI
         POP     BX
         POP     AX
         RET
 LaunchRocket ENDP
 
-; one scanline of annulus at signed row BP (uses RingInnerSq/RingOuterSq, BX=radius)
-DrawRingRow PROC
-        PUSH    AX
-        PUSH    BX
-        PUSH    CX
-        PUSH    SI
-        PUSH    DI
-        PUSH    BP
-        MOV     AX, BP
-        JNS     DRRDyPos
-        NEG     AX
-DRRDyPos:
-        XOR     DX, DX
-        MUL     AX
-        MOV     DI, AX
-        XOR     SI, SI
-        MOV     BL, RingRad
-        XOR     BH, BH
-        MOV     SI, BX
-        NEG     SI
-DRRDX:
-        MOV     AX, SI
-        CMP     AX, BX
-        JG      DRRExit
-        JNS     DRRDxPos
-        NEG     AX
-DRRDxPos:
-        XOR     DX, DX
-        MUL     AX
-        ADD     AX, DI
-        CMP     AX, RingInnerSq
-        JBE     DRRNext
-        CMP     AX, RingOuterSq
-        JA      DRRNext
-        PUSH    AX
-        PUSH    SI
-        PUSH    BP
-        MOV     BX, BurstY
-        ADD     BX, BP
-        MOV     CX, BurstX
-        ADD     CX, SI
-        MOV     BL, BurstTheme
-        XOR     BH, BH
-        MOV     AL, ThemeRocketTab[BX]
-        CALL    DrawSpark
-        POP     BP
-        POP     SI
-        POP     AX
-DRRNext:
-        INC     SI
-        JMP     DRRDX
-DRRExit:
-        POP     BP
-        POP     SI
-        POP     DI
-        POP     CX
-        POP     BX
-        POP     AX
-        RET
-DrawRingRow ENDP
-
-; filled annulus: (R-1)^2 < dx^2+dy^2 <= R^2+R+1 (thick band, no angular gaps)
-DrawRingLayer PROC
-        PUSH    AX
-        PUSH    BX
-        PUSH    CX
-        PUSH    DX
-        PUSH    BP
-        XOR     AX, AX
-        MOV     AL, BurstRadius
-        OR      AL, AL
-        JZ      DRExit
-        XOR     CX, CX
-        MOV     RingInnerSq, CX
-        CMP     AL, 1
-        JE      DROuter
-        DEC     AL
-        XOR     AH, AH
-        MUL     AX
-        MOV     RingInnerSq, AX
-DROuter:
-        XOR     AX, AX
-        MOV     AL, BurstRadius
-        XOR     AH, AH
-        INC     AX
-        MUL     AX
-        MOV     RingOuterSq, AX
-        XOR     AX, AX
-        MOV     AL, BurstRadius
-        CBW
-        MOV     BX, AX
-        MOV     RingRad, AL
-        MOV     BP, AX
-        NEG     BP
-        DEC     BP
-DRDY:
-        INC     BP
-        MOV     AX, BP
-        CMP     AX, BX
-        JG      DRExit
-        CALL    DrawRingRow
-        JMP     DRDY
-DRExit:
-        POP     BP
-        POP     DX
-        POP     CX
-        POP     BX
-        POP     AX
-        RET
-DrawRingLayer ENDP
-
-; redraw rings 1..BurstRadius each burst frame (rings stay bright on screen)
-DrawBloomRedraw PROC
-        PUSH    AX
-        PUSH    BX
-        MOV     BL, BurstRadius
-        CMP     BL, 0
-        JE      DBRDone
-        MOV     BH, 1
-DBRDraw:
-        CMP     BH, BL
-        JA      DBRDone
-        MOV     AL, BH
-        MOV     BurstRadius, AL
-        CALL    DrawRingLayer
-        INC     BH
-        JMP     DBRDraw
-DBRDone:
-        MOV     BurstRadius, BL
-        POP     BX
-        POP     AX
-        RET
-DrawBloomRedraw ENDP
-
-; 5x5 theme-colored block at burst center
-DrawBurstDiscFill PROC
-        PUSH    AX
-        PUSH    BX
-        PUSH    CX
-        PUSH    SI
-        PUSH    DI
-        MOV     BL, BurstTheme
-        XOR     BH, BH
-        MOV     DH, ThemeRocketTab[BX]
-        MOV     DI, -2
-BDFFY:
-        CMP     DI, 2
-        JG      BDFExit
-        MOV     SI, -2
-BDFFX:
-        CMP     SI, 2
-        JG      BDFYNext
-        MOV     BX, BurstY
-        ADD     BX, DI
-        MOV     CX, BurstX
-        ADD     CX, SI
-        MOV     AL, DH
-        CALL    DrawSpark
-        INC     SI
-        JMP     BDFFX
-BDFYNext:
-        INC     DI
-        JMP     BDFFY
-BDFExit:
-        POP     DI
-        POP     SI
-        POP     CX
-        POP     BX
-        POP     AX
-        RET
-DrawBurstDiscFill ENDP
-
-; solid center only (rings drawn once by DrawParticleBurst)
-DrawBurstCore PROC
-        CALL    DrawBurstDiscFill
-        RET
-DrawBurstCore ENDP
-
-; apex burst -> pygame-style particle spray
+; ----------------------------------------------------------------------------
+; TriggerBurst - 火箭到达顶点时触发爆炸（由 UpdateParticles 调用）
+;
+; 步骤：
+;   1. 记录爆炸中心 BurstX/BurstY = 火箭当前 PartX[0]/PartY[0]
+;   2. BurstFired=1，PartActive[0]=0（火箭槽退役）
+;   3. 清空槽 1..MAX_PART-1 旧粒子（防止残留）
+;   4. SpawnPyBurst：在槽 1 起连续生成 PY_PART_CNT=110 个散射粒子
+;   5. TBSpread：对每个新粒子立即调用一次 UpdateBurstPart
+;      （爆炸当帧先扩散一步，视觉上更有爆发感）
+;   6. BurstHold=80：爆炸后额外保持约 80 帧的「散射阶段」帧率
+; ----------------------------------------------------------------------------
 TriggerBurst PROC
         PUSH    AX
         PUSH    BX
@@ -1485,13 +956,11 @@ TriggerBurst PROC
         PUSH    DI
         XOR     SI, SI
         MOV     AX, PartX[SI]
-        MOV     BurstX, AX
+        MOV     BurstX, AX              ; 爆炸中心 X
         MOV     AX, PartY[SI]
-        MOV     BurstY, AX
+        MOV     BurstY, AX              ; 爆炸中心 Y
         MOV     BurstFired, 1
-        MOV     ParticleMode, 1
-        MOV     PartActive[0], 0
-        MOV     FlashTimer, 2
+        MOV     PartActive[0], 0        ; 火箭不再绘制/更新
         MOV     SI, 1
 TBClr:
         CMP     SI, MAX_PART
@@ -1501,22 +970,19 @@ TBClr:
         INC     SI
         JMP     TBClr
 TBSpawn:
-        CALL    SpawnPyBurst
+        CALL    SpawnPyBurst            ; 填充槽 1..110
         MOV     SI, 1
 TBSpread:
         CMP     SI, MAX_PART
         JGE     TBSpreadDone
         CMP     PartActive[SI], PART_BURST
         JNE     TBSpreadNext
-        CALL    UpdateBurstPart
+        CALL    UpdateBurstPart         ; 首帧预扩散
 TBSpreadNext:
         INC     SI
         JMP     TBSpread
 TBSpreadDone:
-        MOV     BurstHold, 80
-        MOV     SoundMode, SOUND_VICTORY
-        MOV     SoundStep, 0
-        MOV     SoundTick, 0
+        MOV     BurstHold, 80           ; 散射阶段倒计时
         POP     DI
         POP     SI
         POP     CX
@@ -1525,205 +991,13 @@ TBSpreadDone:
         RET
 TriggerBurst ENDP
 
-FindFreeSlot PROC
-        PUSH    BX
-        MOV     BX, 1
-FFSLoop:
-        CMP     BX, MAX_PART
-        JGE     FFSFail
-        CMP     PartActive[BX], 0
-        JE      FFSOk
-        INC     BX
-        JMP     FFSLoop
-FFSFail:
-        MOV     BX, 0FFFFH
-FFSOk:
-        MOV     AX, BX
-        POP     BX
-        RET
-FindFreeSlot ENDP
-
-; add one burst particle from rocket slot 0; CF=1 if no free slot
-AddBurstParticle PROC
-        PUSH    AX
-        PUSH    BX
-        PUSH    CX
-        PUSH    DI
-        CALL    FindFreeSlot
-        CMP     AX, 0FFFFH
-        JNE     ABPStart
-        STC
-        JMP     ABPDone
-ABPStart:
-        MOV     DI, AX
-        MOV     BX, DI
-        SHL     BX, 1
-        MOV     AX, BurstX
-        MOV     PartX[BX], AX
-        MOV     AX, BurstY
-        MOV     PartY[BX], AX
-        MOV     AL, BurstIdx
-        MOV     PartBurstIdx[DI], AL
-        MOV     BL, AL
-        XOR     BH, BH
-        MOV     AL, BurstTabVX[BX]
-        CALL    SetDirVel
-        MOV     WORD PTR PartVelXFp[BX], 0
-        MOV     WORD PTR PartVelYFp[BX], 0
-        MOV     AL, PartBurstIdx[DI]
-        MOV     BL, AL
-        XOR     BH, BH
-        MOV     AL, BurstColors[BX]
-        MOV     PartColor[DI], AL
-        MOV     BYTE PTR PartLife[DI], 110
-        MOV     PartActive[DI], 2
-        CLC
-ABPDone:
-        POP     DI
-        POP     CX
-        POP     BX
-        POP     AX
-        RET
-AddBurstParticle ENDP
-
-; erase vertical ascent trail + column below burst
-ClearAscentCol PROC
-        PUSH    AX
-        PUSH    BX
-        PUSH    CX
-        XOR     BX, BX
-ClearUpY:
-        MOV     AX, BurstY
-        SUB     AX, 3
-        CMP     BX, AX
-        JAE     ClearDnY
-        MOV     CX, 154
-ClearUpX:
-        CMP     CX, 166
-        JA      ClearUpNext
-        PUSH    AX
-        PUSH    BX
-        PUSH    CX
-        XOR     AX, AX
-        CALL    PutPixel
-        POP     CX
-        POP     BX
-        POP     AX
-        INC     CX
-        JMP     ClearUpX
-ClearUpNext:
-        INC     BX
-        JMP     ClearUpY
-ClearDnY:
-        MOV     BX, BurstY
-        ADD     BX, 42
-        MOV     AX, SCREEN_H
-ClearDnLoop:
-        CMP     BX, AX
-        JAE     CCExit
-        MOV     CX, 154
-ClearDnX:
-        CMP     CX, 166
-        JA      ClearDnNext
-        PUSH    AX
-        PUSH    BX
-        PUSH    CX
-        XOR     AX, AX
-        CALL    PutPixel
-        POP     CX
-        POP     BX
-        POP     AX
-        INC     CX
-        JMP     ClearDnX
-ClearDnNext:
-        INC     BX
-        JMP     ClearDnLoop
-CCExit:
-        POP     CX
-        POP     BX
-        POP     AX
-        RET
-ClearAscentCol ENDP
-
-; white flash at burst point (uses BurstX/BurstY)
-DrawBurstFlash PROC
-        PUSH    AX
-        PUSH    BX
-        PUSH    CX
-        PUSH    DX
-        PUSH    SI
-        PUSH    DI
-        MOV     BL, BurstTheme
-        XOR     BH, BH
-        MOV     DH, ThemeRocketTab[BX]
-        MOV     BX, BurstY
-        MOV     CX, BurstX
-        MOV     SI, -3
-BFYLoop:
-        CMP     SI, 3
-        JG      BFExit
-        MOV     DI, -3
-BFXLoop:
-        CMP     DI, 3
-        JG      BFYNext
-        PUSH    AX
-        PUSH    BX
-        PUSH    CX
-        PUSH    SI
-        PUSH    DI
-        MOV     AX, BX
-        ADD     AX, SI
-        MOV     BX, AX
-        MOV     AX, CX
-        ADD     AX, DI
-        MOV     CX, AX
-        MOV     AL, DH
-        CALL    PutPixel
-        POP     DI
-        POP     SI
-        POP     CX
-        POP     BX
-        POP     AX
-        INC     DI
-        JMP     BFXLoop
-BFYNext:
-        INC     SI
-        JMP     BFYLoop
-BFExit:
-        POP     DI
-        POP     SI
-        POP     DX
-        POP     CX
-        POP     BX
-        POP     AX
-        RET
-DrawBurstFlash ENDP
-
-; AL=signed dir(-4..4), BX=speed_fp -> AX=velocity_fp
-MulDirSpeed PROC
-        PUSH    BX
-        PUSH    DX
-        MOV     DL, AL
-        MOV     AL, DL
-        JNS     MDAbs
-        NEG     AL
-MDAbs:
-        XOR     AH, AH
-        MUL     BX
-        MOV     CL, 2
-        SHR     AX, CL
-        CMP     DL, 80H
-        JAE     MDNeg
-        JMP     MDOut
-MDNeg:
-        NEG     AX
-MDOut:
-        POP     DX
-        POP     BX
-        RET
-MulDirSpeed ENDP
-
-; CX=scale, AX=8.8 velocity -> AX * scale / 16
+; ----------------------------------------------------------------------------
+; ApplySpeedScale - 对 8.8 定点速度做随机缩放
+; 输入：AX = 未缩放速度，CX = 缩放因子（2..31）
+; 输出：AX = AX × CX ÷ 16（算术右移 SPD_SCALE_DIV=4 位）
+;
+; 用于 SPBAddOne：同一方向的粒子因缩放不同而飞距各异
+; ----------------------------------------------------------------------------
 ApplySpeedScale PROC
         PUSH    BX
         MOV     BX, CX
@@ -1734,31 +1008,40 @@ ApplySpeedScale PROC
         RET
 ApplySpeedScale ENDP
 
-; 8.8 velocity + integer pixel pos (pygame: vy+=0.12, vx*=0.98)
+; ----------------------------------------------------------------------------
+; UpdateBurstPart - 更新单个散射粒子的物理（输入 SI = 槽号）
+;
+; 每帧：
+;   PartVelYFp += GRAVITY_FP        ; Y 向下加速（重力）
+;   PartXFp    += PartVelXFp        ; 亚像素位置累加
+;   PartYFp    += PartVelYFp
+;
+; 亚像素进位到整数坐标（8.8 → 像素）：
+;   delta_x = PartXFp >> 8;  PartX += delta_x;  PartXFp &= 0FFh（保留小数）
+;   delta_y = PartYFp >> 8;  PartY += delta_y;  PartYFp &= 0FFh
+;
+; 无水平阻力；PartVelXFp 恒定，仅 Y 方向受重力影响
+; ----------------------------------------------------------------------------
 UpdateBurstPart PROC
         PUSH    AX
         PUSH    BX
         PUSH    CX
         PUSH    DX
         MOV     BX, SI
-        SHL     BX, 1
+        SHL     BX, 1                   ; 字数组偏移
         MOV     AX, PartVelYFp[BX]
-        ADD     AX, GRAVITY_FP
+        ADD     AX, GRAVITY_FP          ; vy += 重力
         MOV     PartVelYFp[BX], AX
         MOV     AX, PartVelXFp[BX]
-        MOV     CL, DRAG_SHIFT
-        SAR     AX, CL
-        SUB     PartVelXFp[BX], AX
-        MOV     AX, PartVelXFp[BX]
-        ADD     PartXFp[BX], AX
+        ADD     PartXFp[BX], AX         ; 亚像素 X 累加
         MOV     AX, PartVelYFp[BX]
-        ADD     PartYFp[BX], AX
+        ADD     PartYFp[BX], AX         ; 亚像素 Y 累加
         MOV     AX, PartXFp[BX]
         MOV     CL, 8
-        SAR     AX, CL
+        SAR     AX, CL                  ; 取整数增量
         ADD     PartX[BX], AX
         MOV     AX, PartXFp[BX]
-        AND     AX, 0FFH
+        AND     AX, 0FFH                ; 保留小数部分
         MOV     PartXFp[BX], AX
         MOV     AX, PartYFp[BX]
         SAR     AX, CL
@@ -1773,7 +1056,11 @@ UpdateBurstPart PROC
         RET
 UpdateBurstPart ENDP
 
-; AL=1 if any PART_BURST slot active
+; ----------------------------------------------------------------------------
+; HasBurstParticles - 扫描槽 1..MAX_PART-1 是否存在活跃散射粒子
+; 输出：AL=1 至少有一个 PartActive=PART_BURST；AL=0 全部非散射
+; 用于 DrawParticles / ShortDelay 判断当前处于爆炸还是火箭阶段
+; ----------------------------------------------------------------------------
 HasBurstParticles PROC
         PUSH    BX
         PUSH    SI
@@ -1796,7 +1083,13 @@ HBPExit:
         RET
 HasBurstParticles ENDP
 
-; PY_PART_CNT particles in slots 1..N; BP=counter
+; ----------------------------------------------------------------------------
+; SpawnPyBurst - 从爆炸中心批量生成 PY_PART_CNT=110 个散射粒子
+;
+; DI 从 1 递增，连续调用 SPBAddOne 共 110 次；
+; 方向取自 PyDirVX/VY 表（预计算的 110 个近似单位向量，均匀环向分布）
+; 槽 111 保留空闲（MAX_PART=112，0=火箭槽）
+; ----------------------------------------------------------------------------
 SpawnPyBurst PROC
         PUSH    AX
         PUSH    BX
@@ -1824,7 +1117,14 @@ SPBDone:
         RET
 SpawnPyBurst ENDP
 
-; AL = random color from current BurstTheme palette
+; ----------------------------------------------------------------------------
+; PickThemeColor - 从当前 BurstTheme 的调色板条目中随机取色
+; 输出：AL = VGA 调色板索引
+;
+; ThemeColors 按主题分块，每块 THEME_MAX_COLORS=9 字节：
+;   索引 = ThemeIdx × 9 + random(0 .. ThemeColorCntTab[主题]-1)
+; 金主题 9 色，其余主题各 5 色
+; ----------------------------------------------------------------------------
 PickThemeColor PROC
         PUSH    BX
         PUSH    CX
@@ -1847,36 +1147,52 @@ PickThemeColor PROC
         RET
 PickThemeColor ENDP
 
-; DI=slot 1..N: center spawn + PyDir uniform ring + random life
+; ----------------------------------------------------------------------------
+; SPBAddOne - 在槽 DI 创建一个散射粒子，然后 DI++
+;
+; 出生：PartX/Y = BurstX/Y（爆炸中心），亚像素 PartXFp/YFp = 0
+;
+; 初速度（8.8 定点）：
+;   scale = random(SPD_SCALE_MIN .. SPD_SCALE_MIN+SPD_SCALE_RNG-1)  ; 2..31
+;   vx_fp = PyDirVX[粒子序号] × PY_SPEED_MUL(80) × scale ÷ 16
+;   vy_fp = PyDirVY[粒子序号] × PY_SPEED_MUL(80) × scale ÷ 16
+;   粒子序号 = DI-1（与方向表下标对应）
+;
+; 其余属性：
+;   PartLife = LIFE_MIN + random(LIFE_RNG)   ; 40..70 帧
+;   PartColor = PickThemeColor()
+;   PartSize  = random(1..3)                 ; 1px / 2×2 / 3×3
+;   PartActive = PART_BURST(3)
+; ----------------------------------------------------------------------------
 SPBAddOne PROC
         PUSH    AX
         PUSH    BX
         PUSH    CX
         PUSH    SI
         MOV     BX, DI
-        DEC     BX
+        DEC     BX                      ; 方向表下标 = 槽号-1
         MOV     SI, DI
         SHL     SI, 1
         MOV     AX, BurstX
-        MOV     PartX[SI], AX
+        MOV     PartX[SI], AX           ; 从爆炸中心出生
         MOV     AX, BurstY
         MOV     PartY[SI], AX
         MOV     WORD PTR PartXFp[SI], 0
         MOV     WORD PTR PartYFp[SI], 0
         MOV     CL, SPD_SCALE_RNG
         CALL    RandMod
-        ADD     AL, SPD_SCALE_MIN
+        ADD     AL, SPD_SCALE_MIN       ; 速度缩放 2..31
         CBW
         PUSH    AX
         MOV     BX, DI
         DEC     BX
-        MOV     AL, PyDirVX[BX]
+        MOV     AL, PyDirVX[BX]         ; 方向分量 -6..+6
         CBW
-        MOV     BX, PY_SPEED_MUL
+        MOV     BX, PY_SPEED_MUL        ; ×80
         IMUL    BX
         POP     CX
         PUSH    CX
-        CALL    ApplySpeedScale
+        CALL    ApplySpeedScale         ; ×scale÷16 → PartVelXFp
         MOV     SI, DI
         SHL     SI, 1
         MOV     PartVelXFp[SI], AX
@@ -1887,22 +1203,22 @@ SPBAddOne PROC
         MOV     BX, PY_SPEED_MUL
         IMUL    BX
         POP     CX
-        CALL    ApplySpeedScale
+        CALL    ApplySpeedScale         ; → PartVelYFp
         MOV     SI, DI
         SHL     SI, 1
         MOV     PartVelYFp[SI], AX
         MOV     CL, LIFE_RNG
         CALL    RandMod
-        ADD     AL, LIFE_MIN
+        ADD     AL, LIFE_MIN            ; 寿命 40..70 帧
         MOV     PartLife[DI], AL
         CALL    PickThemeColor
         MOV     PartColor[DI], AL
         MOV     CL, 3
         CALL    RandMod
-        INC     AL
+        INC     AL                      ; 尺寸 1..3
         MOV     PartSize[DI], AL
         MOV     BYTE PTR PartActive[DI], PART_BURST
-        INC     DI
+        INC     DI                      ; 下一空闲槽
         POP     SI
         POP     CX
         POP     BX
@@ -1910,138 +1226,20 @@ SPBAddOne PROC
         RET
 SPBAddOne ENDP
 
-MoveY PROC
-        PUSH    BX
-        MOV     BL, AL
-        CMP     BL, 80H
-        JAE     MYNeg
-        XOR     AH, AH
-        ADD     PartY[SI], AX
-        JMP     MYDone
-MYNeg:
-        NEG     BL
-        XOR     BH, BH
-        SUB     PartY[SI], BX
-        JC      MYZero
-        JMP     MYDone
-MYZero:
-        MOV     PartY[SI], 0
-MYDone:
-        POP     BX
-        RET
-MoveY ENDP
-
-MoveX PROC
-        PUSH    BX
-        MOV     BL, AL
-        CMP     BL, 80H
-        JAE     MXNeg
-        XOR     AH, AH
-        ADD     PartX[SI], AX
-        JMP     MXDone
-MXNeg:
-        NEG     BL
-        XOR     BH, BH
-        SUB     PartX[SI], BX
-MXDone:
-        POP     BX
-        RET
-MoveX ENDP
-
-; AL = direction tab -> velocity -1/0/1 in AL
-SetDirVel PROC
-        CMP     AL, 0
-        JE      SDVZero
-        CMP     AL, 80H
-        JAE     SDVNeg
-        MOV     AL, 1
-        RET
-SDVNeg:
-        MOV     AL, 0FFH
-        RET
-SDVZero:
-        XOR     AL, AL
-        RET
-SetDirVel ENDP
-
-; AL = signed direction byte, multiply by BurstRadius -> AX
-ScaleSigned PROC
-        PUSH    BX
-        MOV     BL, BurstRadius
-        XOR     BH, BH
-        XOR     AH, AH
-        CMP     AL, 80H
-        JAE     SSNeg
-        MUL     BL
-        JMP     SSDone
-SSNeg:
-        NEG     AL
-        MUL     BL
-        NEG     AX
-SSDone:
-        POP     BX
-        RET
-ScaleSigned ENDP
-
-; SI = particle slot: set PartX/Y from burst center + tab * BurstRadius
-ApplyBurstPos PROC
-        PUSH    BX
-        MOV     BL, PartBurstIdx[SI]
-        XOR     BH, BH
-        PUSH    BX
-        MOV     AL, BurstTabVX[BX]
-        CALL    ScaleSigned
-        ADD     AX, BurstX
-        MOV     BX, SI
-        SHL     BX, 1
-        MOV     PartX[BX], AX
-        POP     BX
-        PUSH    BX
-        MOV     AL, BurstTabVY[BX]
-        CALL    ScaleSigned
-        ADD     AX, BurstY
-        MOV     BX, SI
-        SHL     BX, 1
-        MOV     PartY[BX], AX
-        POP     BX
-        POP     BX
-        RET
-ApplyBurstPos ENDP
-
-SyncBurstPositions PROC
-        PUSH    SI
-        MOV     SI, 1
-SBPLoop:
-        CMP     SI, MAX_PART
-        JGE     SBPExit
-        CMP     PartActive[SI], 2
-        JNE     SBPNext
-        CALL    ApplyBurstPos
-SBPNext:
-        INC     SI
-        JMP     SBPLoop
-SBPExit:
-        POP     SI
-        RET
-SyncBurstPositions ENDP
-
-UpdateBurstRadius PROC
-        CMP     BurstHold, 0
-        JE      UBRDone
-        CMP     BurstRadius, BURST_RADIUS_MAX
-        JAE     UBRDone
-        CMP     BurstExpandDly, 0
-        JE      UBRInc
-        DEC     BurstExpandDly
-        JMP     UBRDone
-UBRInc:
-        MOV     BurstExpandDly, 2
-        INC     BurstRadius
-        CALL    DrawRingLayer
-UBRDone:
-        RET
-UpdateBurstRadius ENDP
-
+; ----------------------------------------------------------------------------
+; UpdateParticles - 粒子系统主更新（每帧最先调用）
+;
+; 遍历槽 0..MAX_PART-1，按 PartActive 分派：
+;   0        → 跳过（空闲槽）
+;   1        → 火箭：若未爆炸则 UpdateRocketAscent
+;   PART_BURST(3) → 散射：UpdateBurstPart + PartLife--
+;                   寿命归零则 PartActive=0
+;
+; 遍历结束后 UPApexCheck（顶点检测，与槽循环分离）：
+;   条件：BurstFired=0 且 火箭存活 且 RocketVelFp≥0
+;   → 速度由负变非负，视为到达顶点，调用 TriggerBurst
+;   （RocketVelFp<0 表示仍在上升）
+; ----------------------------------------------------------------------------
 UpdateParticles PROC
         PUSH    AX
         PUSH    BX
@@ -2067,15 +1265,15 @@ UPLoop:
         CMP     AL, 0
         JE      UPDeactivate
         CALL    UpdateBurstPart
-        DEC     BYTE PTR PartLife[SI]
+        DEC     BYTE PTR PartLife[SI]   ; 每帧减寿
         JMP     UPNext
 UPRocket:
         CMP     BurstFired, 0
-        JNE     UPNext
+        JNE     UPNext                  ; 已爆炸则不再更新火箭
         CALL    UpdateRocketAscent
         JMP     UPNext
 UPDeactivate:
-        MOV     PartActive[SI], 0
+        MOV     PartActive[SI], 0       ; 散射粒子消亡
 UPNext:
         INC     SI
         JMP     UPLoop
@@ -2086,24 +1284,20 @@ UPApexCheck:
         JNE     UPExit
         MOV     AX, RocketVelFp
         CMP     AX, 0
-        JL      UPExit
+        JL      UPExit                  ; 负速度 = 仍向上
         CALL    TriggerBurst
         JMP     UPExit
 UpdateParticles ENDP
 
-; reset ParticleMode when burst particles all gone
-CheckBurstDone PROC
-        CMP     ParticleMode, 0
-        JE      CBDExit
-        CALL    HasBurstParticles
-        CMP     AL, 0
-        JNE     CBDExit
-        MOV     ParticleMode, 0
-CBDExit:
-        RET
-CheckBurstDone ENDP
-
-; when all particles gone, wait then relaunch single rocket
+; ----------------------------------------------------------------------------
+; CheckRelaunch - 散射结束后自动发射下一发
+;
+; 每帧扫描 PartActive[0..MAX_PART-1]：
+;   任一槽非 0 → 仍有活动物体，RelaunchDly 清零并返回
+;   全部空闲   → RelaunchDly++；累计到 75 帧后调用 LaunchRocket
+;
+; 75 帧空闲 ≈ 给观众短暂停顿，再开始下一发（主题自动轮换）
+; ----------------------------------------------------------------------------
 CheckRelaunch PROC
         PUSH    AX
         PUSH    SI

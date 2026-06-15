@@ -7,15 +7,13 @@ DOS 汇编烟花动画（VGA mode 13h，320×200×256 色）。
 
 - 火箭从屏幕底部升空，约 2 秒后在上方爆炸
 - 六色主题轮换：金 → 绿 → 红 → 蓝 → 紫 → 青
-- 约 220 个爆炸粒子，尺寸随机为 1×1、2×2、3×3
-- 升空音效 + 爆炸后《超级马里奥兄弟》过关曲风格 fanfare
-- 简单物理：重力、阻力、固定点运算
+- 约 110 个爆炸粒子，尺寸随机为 1×1、2×2、3×3
+- 简单物理：重力、固定点运算
 
 ## 环境
 
 - **MASM 5.x** + **LINK**
 - 支持 **VGA 图形模式 13h** 的 DOS 环境（推荐 [DOSBox](https://www.dosbox.com/)）
-- PC 扬声器（音效）
 
 ## 编译与运行
 
@@ -43,7 +41,6 @@ firework.exe
 - `LaunchRocket` / `UpdateRocketAscent` — 火箭升空
 - `TriggerBurst` / `SpawnPyBurst` — 爆炸与粒子生成
 - `UpdateBurstPart` / `DrawParticles` — 粒子运动与绘制
-- `UpdateSound` — 升空与过关音效
 
 ## 说明
 
